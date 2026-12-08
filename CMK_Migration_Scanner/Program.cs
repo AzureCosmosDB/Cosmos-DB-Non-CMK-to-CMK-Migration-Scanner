@@ -106,6 +106,7 @@ namespace CmkScanner
                         scannerResult = await CosmosClientScanner.ScanWithCosmosClientAsync(
                             credentials,
                             (CosmosDBAuthType)authType,
+                            (CosmosDBApiTypes)apiType,
                             exponentialBaseValue);
                         break;
                     case CosmosDBApiTypes.MongoDB:

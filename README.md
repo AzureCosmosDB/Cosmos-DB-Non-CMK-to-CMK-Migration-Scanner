@@ -19,6 +19,8 @@
 
 In order to allow an existing Cosmos DB account to use to CMK, a scan needs to be done to ensure that the account doesn't have "big ids". A "big id" is a document id that exceeds 990 characters length. This scan is mandatory for the CMK migration and it is done by Microsoft automatically/ However, customers can replicate the scan result with this project. More info: https://learn.microsoft.com/en-us/azure/cosmos-db/how-to-setup-customer-managed-keys-existing-accounts
 
+This tool checks for long IDs; it does not enable CMK or replace the service-side migration validation.
+
 ## Project Structure
 
 The CMK Migration Tool project is a C# command-line executable. The tool consists on the main file, with an Utility files for validations, that scans by using one of the two available scanners (depending the APIs):
@@ -38,6 +40,8 @@ git clone https://github.com/AzureCosmosDB/Cosmos-DB-Non-CMK-to-CMK-Migration-Sc
 
 ### Run the program
 
+Install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) before running the scanner.
+
 Move to the `CMK_Migration_Scanner` folder, the project files are located there. Before running the program, you need to select the authorization method to connect to your Azure Cosmos DB Account. You can choose up to three different authorization methods, which depends on the API type of your account. The options are shown as:
 
 - If you are using **MongoDB**: Account Keys.
@@ -55,7 +59,9 @@ The next step is to provide your account details. Depending on the authorization
 
 The script allows to run using `environment variables` or `arguments`. Once you understood the information mentioned earlier, move to the the desired run method and check which are your required details.
 
-There is an optional value of `exponential-base-value`, which will be used if your account is facing issues with 429s http errors. This value helps to create batches of documents to query, depending on the amount of documents per container and the retry attempts. The value can be from 2 to 10. The default value is 2.
+For SQL, Gremlin and Table scans, 429 responses that exhaust the SDK's retries are retried up to four additional times per container, resuming from the last successfully read page. The scanner honors `RetryAfter` and cancellation. If no positive retry delay is provided, it waits `exponential-base-value` raised to the retry number in seconds, capped at 60 seconds. This optional base can be from 2 to 10 and defaults to 2; it can also be set through `CMK_EXPO_BASE_VALUE`. The scanner does not issue extra document-count queries during retries, and exhausted retries are reported as a scan error rather than a successful validation.
+
+The SDK scanner reuses one Cosmos client for the scan in Direct mode, with a three-minute request timeout and up to five SDK retries for throttled requests. Gremlin and Table metadata requests include the account's API-type header; MongoDB REST requests include the MongoDB API-type header. Server certificates are validated using the platform defaults. Authentication remains customer-provided account credentials, not service-internal authentication.
 
 #### Using environment variables
 
