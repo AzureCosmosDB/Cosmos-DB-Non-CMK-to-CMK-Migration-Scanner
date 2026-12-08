@@ -197,7 +197,9 @@ namespace CmkScanner
             // If account is affected for 429s, we will wait and retry with less data in batches.
             QueryRequestOptions queryRequestOptions = new()
             {
-                MaxConcurrency = -1
+                MaxConcurrency = -1,
+                MaxBufferedItemCount = -1,
+                MaxItemCount = -1
             };
 
             if (retryAttemptsForTooManyRequests >= 1)
