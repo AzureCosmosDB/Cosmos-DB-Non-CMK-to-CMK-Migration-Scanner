@@ -5,7 +5,7 @@
 namespace CmkScanner
 {
     using System.Collections.Concurrent;
-    using System.Diagnostics;
+    using System.Net;
     using Azure.Core;
     using Azure.Identity;
     using Microsoft.Azure.Cosmos;
@@ -27,6 +27,8 @@ namespace CmkScanner
     /// </summary>
     public class CosmosClientScanner
     {
+        private const int MaxThrottlingRetries = 4;
+
         // Query stops once it finds a document with a big ID.
         public static readonly string Query =
             "SELECT TOP 1 c.id != 0 as DocumentFound FROM c WHERE LENGTH(c.id) > 990";
@@ -90,30 +92,6 @@ namespace CmkScanner
                 ? throw new Exception(
                     "Unexpected error when fetching containers from account.")
                 : containers.ToList();
-        }
-
-        /// <summary>
-        /// Get the amount of documents in the container. This query only runs after a 429 Too Many Requests
-        /// exception happen. It will get the amount of documents in the container to split the query in batches.
-        /// </summary>
-        /// <param name="container">Affected container by the 429s.</param>
-        /// <param name="cancellationToken">Cancellation token in case unexpected errors happen.</param>
-        /// <returns>Amount of documents in the specific container.</returns>
-        public static async Task<int> GetAmountOfDocumentsInContainerAsync(
-            Container container,
-            CancellationToken cancellationToken)
-        {
-            int amountOfDocuments = 0;
-            using (FeedIterator<int> iterator = container.GetItemQueryIterator<int>(
-                queryText: "SELECT VALUE COUNT(1) FROM c"))
-            {
-                while (iterator.HasMoreResults)
-                {
-                    FeedResponse<int> currentResultSet = await iterator.ReadNextAsync(cancellationToken);
-                    amountOfDocuments += currentResultSet.FirstOrDefault();
-                }
-            }
-            return amountOfDocuments;
         }
 
         /// <summary>
@@ -187,14 +165,12 @@ namespace CmkScanner
             string query,
             string databaseName,
             string containerName,
-            int retryAttemptsForTooManyRequests,
             int exponentialBaseValue,
             CancellationToken cancellationToken)
         {
             // Get the container to run the query.
             Container container = client.GetContainer(databaseName, containerName);
 
-            // If account is affected for 429s, we will wait and retry with less data in batches.
             QueryRequestOptions queryRequestOptions = new()
             {
                 MaxConcurrency = -1,
@@ -202,56 +178,58 @@ namespace CmkScanner
                 MaxItemCount = -1
             };
 
-            if (retryAttemptsForTooManyRequests >= 1)
+            string? continuationToken = null;
+            int retryAttemptsForTooManyRequests = 0;
+            while (true)
             {
-                // Calculate the batch of documents to get in the query. This value depends on the retry attempts and amount of documents.
-                int totalDocuments = await GetAmountOfDocumentsInContainerAsync(container, cancellationToken);
-                int documentsToGet =
-                    (int)Math.Ceiling(totalDocuments / Math.Pow(exponentialBaseValue, retryAttemptsForTooManyRequests));
+                cancellationToken.ThrowIfCancellationRequested();
 
-                if (documentsToGet <= 1)
+                try
                 {
-                    throw new Exception("Retries exceeded for TooManyRequests exceptions.");
-                }
+                    using FeedIterator<ExpectedResult> iterator = container.GetItemQueryIterator<ExpectedResult>(
+                        queryText: query,
+                        continuationToken: continuationToken,
+                        requestOptions: queryRequestOptions);
 
-                // We will only query this amount of data per batch.
-                queryRequestOptions.MaxBufferedItemCount = documentsToGet;
-            }
-
-            // Get the iterator ready to run the query.
-            using FeedIterator<ExpectedResult> iterator = container.GetItemQueryIterator<ExpectedResult>(
-                queryText: query,
-                requestOptions: queryRequestOptions);
-
-            // Analyze results.
-            while (iterator.HasMoreResults)
-            {
-                // First validates that the cancellation token has not been cancelled.
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                }
-
-                // Runs the query and gets the results.
-                FeedResponse<ExpectedResult> currentResultSet =
-                    await iterator.ReadNextAsync(cancellationToken);
-
-                foreach (ExpectedResult res in currentResultSet)
-                {
-                    // Query optimized to stop when the first document is found.
-                    if (res.DocumentFound)
+                    while (iterator.HasMoreResults)
                     {
-                        CmkScannerUtility.WriteScannerUpdate(
-                            $"In the container {container.Id}, there is at least one document with big id.",
-                            ConsoleColor.Red);
-                        return true;
+                        FeedResponse<ExpectedResult> currentResultSet =
+                            await iterator.ReadNextAsync(cancellationToken);
+
+                        foreach (ExpectedResult res in currentResultSet)
+                        {
+                            if (res.DocumentFound)
+                            {
+                                CmkScannerUtility.WriteScannerUpdate(
+                                    $"In the container {container.Id}, there is at least one document with big id.",
+                                    ConsoleColor.Red);
+                                return true;
+                            }
+                        }
+
+                        continuationToken = currentResultSet.ContinuationToken;
                     }
+
+                    return false;
+                }
+                catch (CosmosException e) when (
+                    e.StatusCode == HttpStatusCode.TooManyRequests
+                    && retryAttemptsForTooManyRequests < CosmosClientScanner.MaxThrottlingRetries)
+                {
+                    retryAttemptsForTooManyRequests++;
+                    TimeSpan delay = e.RetryAfter.GetValueOrDefault();
+                    if (delay <= TimeSpan.Zero)
+                    {
+                        delay = TimeSpan.FromSeconds(
+                            Math.Min(60, Math.Pow(exponentialBaseValue, retryAttemptsForTooManyRequests)));
+                    }
+
+                    CmkScannerUtility.WriteScannerUpdate(
+                        $"Throttled scanning container {containerName} in database {databaseName}. Retrying from the last completed page in {delay}. Retry {retryAttemptsForTooManyRequests}/{CosmosClientScanner.MaxThrottlingRetries}.",
+                        ConsoleColor.Yellow);
+                    await Task.Delay(delay, cancellationToken);
                 }
             }
-
-            // DocumentFound is false or there were no results that met the
-            // condition (currentResultSet.Count == 0).
-            return false;
         }
 
         /// <summary>
@@ -327,7 +305,7 @@ namespace CmkScanner
             CosmosDBApiTypes apiType,
             int exponentialBaseValue)
         {
-            CancellationTokenSource migrationFailedTokenSource = new();
+            using CancellationTokenSource migrationFailedTokenSource = new();
 
             // Initialize the Cosmos client
             using CosmosClient client = GetCosmosClient(
@@ -360,94 +338,45 @@ namespace CmkScanner
 
             List<Task> tasks = containers.Select(dbAndCont => Task.Run(async () =>
             {
-                bool keepTrying = true;
-                bool? wereDocumentsWithBigIdsFound = null;
-                int retryAttemptsForTooManyRequests = 0;
-
-                // This loop works as a retry policy for scenarios when retriable exceptions happen.
-                while (keepTrying)
+                try
                 {
-                    // First check if the token was cancelled. If so, throw an exception to stop the task.
-                    if (migrationFailedTokenSource.IsCancellationRequested)
-                    {
-                        throw new TaskCanceledException();
-                    }
-
+                    migrationFailedTokenSource.Token.ThrowIfCancellationRequested();
                     CmkScannerUtility.WriteScannerUpdate(
-                        $"Scanning container {dbAndCont.Container} in database {dbAndCont.Database}. Current time: {DateTime.Now}. Retry attempts: {retryAttemptsForTooManyRequests}...");
-                    Stopwatch stopWatchPerRequest = new();
+                        $"Scanning container {dbAndCont.Container} in database {dbAndCont.Database}. Current time: {DateTime.Now}...");
+                    bool wereDocumentsWithBigIdsFound = await CosmosClientScanner.SearchForDocumentsWithBigIdsAsync(
+                        client,
+                        CosmosClientScanner.Query,
+                        dbAndCont.Database,
+                        dbAndCont.Container,
+                        exponentialBaseValue,
+                        migrationFailedTokenSource.Token);
 
-                    try
+                    if (wereDocumentsWithBigIdsFound)
                     {
-                        // Will look for documents with Big Ids. If found one, workflow ends with invalid.
-                        wereDocumentsWithBigIdsFound = await SearchForDocumentsWithBigIdsAsync(
-                            client,
-                            Query,
-                            dbAndCont.Database,
-                            dbAndCont.Container,
-                            retryAttemptsForTooManyRequests,
-                            exponentialBaseValue,
-                            migrationFailedTokenSource.Token);
-
-                        // Query done. Exits loop.
-                        keepTrying = false;
+                        Interlocked.Exchange(ref bigIdFound, 1);
+                        migrationFailedTokenSource.Cancel();
                     }
-                    catch (Exception e)
+                    else
                     {
-                        if (e is not TaskCanceledException)
-                        {
-                            CmkScannerUtility.WriteScannerUpdate(
-                                $"Exception: {e.Message}",
-                                ConsoleColor.Red);
-
-                            // 429 exception handling.
-                            if (e is CosmosException cosmosException
-                                && cosmosException.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
-                            {
-                                retryAttemptsForTooManyRequests++;
-                                TimeSpan? time = cosmosException.RetryAfter;
-                                if (time != null)
-                                {
-                                    
-                                    CmkScannerUtility.WriteScannerUpdate(
-                                        $"Current time: {DateTime.Now}. Waiting for {time} before retrying.",
-                                        ConsoleColor.Yellow);
-                                    await Task.Delay(delay: (TimeSpan)time);
-                                }
-                            }
-                            else
-                            {
-                                // Set flag to 1 to let other tasks know an error happened.
-                                Interlocked.Exchange(ref unexpectedError, 1);
-                                migrationFailedTokenSource.Cancel();
-                                throw;
-                            }
-                        }
-                        else
-                        {
-                            // If the task was cancelled, stop trying to search for documents.
-                            keepTrying = false;
-                        }
+                        CmkScannerUtility.WriteScannerUpdate(
+                            $"Scanning container {dbAndCont.Container} in database {dbAndCont.Database} finished. There were no big IDs found.",
+                            ConsoleColor.Green);
                     }
                 }
-
-                // Outside the retry loop, we check the result of the query.
-                if (wereDocumentsWithBigIdsFound.HasValue && wereDocumentsWithBigIdsFound == true)
+                catch (OperationCanceledException) when (migrationFailedTokenSource.IsCancellationRequested)
                 {
-                    // If a big id is found, set the atomic flag to 1 which means true.
-                    Interlocked.Exchange(ref bigIdFound, 1);
-
-                    // Cancel all other tasks, no need to keep searching.
+                    CmkScannerUtility.WriteScannerUpdate(
+                        $"Scanning container {dbAndCont.Container} in database {dbAndCont.Database} stopped because another scan ended the operation.");
+                }
+                catch (Exception e)
+                {
+                    Interlocked.Exchange(ref unexpectedError, 1);
+                    CmkScannerUtility.WriteScannerUpdate(
+                        $"ERROR: Scanning container {dbAndCont.Container} in database {dbAndCont.Database} failed: {e}",
+                        ConsoleColor.Red);
                     migrationFailedTokenSource.Cancel();
                 }
-                else
-                {
-                    // If no big id was found, print a message to the user.
-                    CmkScannerUtility.WriteScannerUpdate(
-                        $"Scanning container {dbAndCont.Container} in database {dbAndCont.Database} finished. There were no big IDs found.",
-                        ConsoleColor.Green);
-                }
-            }, migrationFailedTokenSource.Token)).ToList();
+            })).ToList();
 
             // Wait for all tasks to finish.
             CmkScannerUtility.WriteScannerUpdate("Scanning...");
