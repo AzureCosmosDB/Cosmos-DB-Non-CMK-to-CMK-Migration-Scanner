@@ -279,19 +279,18 @@ namespace CmkScanner
             string resourceLink = $"dbs/{database}";
             string date = DateTime.UtcNow.ToString("r");
 
-            // Clear default and old headers to avoid conflicts.
-            httpClient.DefaultRequestHeaders.Clear();
-            httpClient.DefaultRequestHeaders.Add(
+            using HttpRequestMessage httpRequest = new(HttpMethod.Get, new Uri(url));
+            httpRequest.Headers.Add(
                 "authorization",
                 GenerateMasterKeyAuthorizationSignature(
                     HttpMethod.Get, "colls", resourceLink, date, credentials.AccountKey!));
-            httpClient.DefaultRequestHeaders.Add("x-ms-date", date);
-            httpClient.DefaultRequestHeaders.Add("x-ms-version", ApiVersion);
+            httpRequest.Headers.Add("x-ms-date", date);
+            httpRequest.Headers.Add("x-ms-version", ApiVersion);
+            httpRequest.Headers.Add("x-ms-cosmos-apitype", "MongoDB");
 
-            // Sends POST request with the query as body.
-            HttpRequestMessage httpRequest = new() { Method = HttpMethod.Get, RequestUri = new Uri(url) };
-            HttpResponseMessage response =
+            using HttpResponseMessage response =
                 await httpClient.SendAsync(httpRequest, cancellationToken: cancellationToken);
+            response.EnsureSuccessStatusCode();
             string responseContent = await response.Content.ReadAsStringAsync(cancellationToken);
             JsonElement responseObject = JsonSerializer.Deserialize<JsonElement>(responseContent);
             List<string> containers = new();
@@ -317,7 +316,7 @@ namespace CmkScanner
             CosmosDBCredentialForScanner credentials)
         {
             CancellationTokenSource migrationFailedTokenSource = new();
-            HttpClient httpClient = new();
+            using HttpClient httpClient = new();
 
             // Get all containers and databases from the account.
             List<DatabaseAndContainer> containers;

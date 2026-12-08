@@ -6,7 +6,6 @@ namespace CmkScanner
 {
     using System.Collections.Concurrent;
     using System.Diagnostics;
-    using System.Security.Authentication;
     using Azure.Core;
     using Azure.Identity;
     using Microsoft.Azure.Cosmos;
@@ -218,7 +217,7 @@ namespace CmkScanner
             }
 
             // Get the iterator ready to run the query.
-            FeedIterator<ExpectedResult> iterator = container.GetItemQueryIterator<ExpectedResult>(
+            using FeedIterator<ExpectedResult> iterator = container.GetItemQueryIterator<ExpectedResult>(
                 queryText: query,
                 requestOptions: queryRequestOptions);
 
@@ -262,34 +261,28 @@ namespace CmkScanner
         /// <exception cref="ArgumentException"></exception>
         public static CosmosClient GetCosmosClient(
             CosmosDBCredentialForScanner credentials,
-            CosmosDBAuthType authType)
+            CosmosDBAuthType authType,
+            CosmosDBApiTypes apiType)
         {
-            // Ensure you allow TLS 1.2 or update to your desired version.
-            SslProtocols tlsVersion = SslProtocols.Tls12;
-
-            // Configure the client options like TLS Version or certificates if needed.
-            HttpMessageHandler clientCertificateHandler = new HttpClientHandler()
-            {
-                ClientCertificateOptions = ClientCertificateOption.Manual,
-                SslProtocols = tlsVersion,
-                ServerCertificateCustomValidationCallback =
-                    (httpRequestMessage, cert, cetChain, policyErrors) =>
-                    {
-                        return true;
-                    }
-            };
-
             CosmosClientOptions options = new()
             {
-                // Connection mode set to Direct for better performance. Modify if needed.
                 ConnectionMode = ConnectionMode.Direct,
-                HttpClientFactory = () =>
-                {
-                    return new HttpClient(
-                        clientCertificateHandler
-                    );
-                },
+                ApplicationName = "CmkMigrationScanner",
+                RequestTimeout = TimeSpan.FromMinutes(3),
+                MaxRetryAttemptsOnRateLimitedRequests = 5,
+                MaxTcpConnectionsPerEndpoint = 200,
+                IdleTcpConnectionTimeout = TimeSpan.FromMinutes(20),
+                OpenTcpConnectionTimeout = TimeSpan.FromSeconds(30),
             };
+
+            // The public SDK does not expose the API-type option for metadata requests.
+            if (apiType == CosmosDBApiTypes.Gremlin || apiType == CosmosDBApiTypes.Table)
+            {
+                options.HttpClientFactory = () => new HttpClient
+                {
+                    DefaultRequestHeaders = { { "x-ms-cosmos-apitype", apiType.ToString() } }
+                };
+            }
 
             switch (authType)
             {
@@ -329,6 +322,7 @@ namespace CmkScanner
         public static async Task<ScannerResult> ScanWithCosmosClientAsync(
             CosmosDBCredentialForScanner credentials,
             CosmosDBAuthType authType,
+            CosmosDBApiTypes apiType,
             int exponentialBaseValue)
         {
             CancellationTokenSource migrationFailedTokenSource = new();
@@ -336,7 +330,8 @@ namespace CmkScanner
             // Initialize the Cosmos client
             using CosmosClient client = GetCosmosClient(
                 credentials,
-                authType);
+                authType,
+                apiType);
 
             // Cosmos DB Client connected!
             CmkScannerUtility.WriteScannerUpdate("Credentials validated.");
